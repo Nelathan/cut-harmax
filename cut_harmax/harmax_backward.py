@@ -155,29 +155,22 @@ def _harmax_backward_kernel(
     # Pre-compute ||v||^2
     v_norm_sq = tl.sum(e_block * e_block, axis=1)
     # Pre-compute ||w_j||^2
-    w_norm_sq = tl.sum(c_block * c_block, axis=0)
+    w_norm_sq = tl.sum(c_block * c_block, axis=1)
 
     # Compute squared Euclidean distances: L_j = ||v||^2 + ||w_j||^2 - 2(v·w_j)
     distances = v_norm_sq[:, None] + w_norm_sq[None, :] - 2.0 * dot_products
     distances = distances + EPS  # Add epsilon to prevent division by zero
+
+    v_mask_flat = (pid_v * BLOCK_V + tl.arange(0, BLOCK_V)) < V
+    distances = tl.where(v_mask_flat[None, :], distances, float("inf"))
 
     if HAS_VALIDS:
         lse = tl.load(LSE + (pid_b * BLOCK_B + tl.arange(0, BLOCK_B)) % B)
     else:
         lse = tl.load(LSE + offs_b)
 
-    # Find minimum distance for stable computation
-    min_distances = tl.min(distances, axis=1)
-    min_distances_stable = min_distances + EPS
-
-    # Compute sum of reciprocals: S = sum(1/L_j)
-    # Using stable computation: S = (1/L_min) * sum(L_min / L_j)
-    stable_distances = distances / min_distances_stable[:, None]
-    sum_reciprocals = tl.sum(1.0 / stable_distances, axis=1)
-    S = (1.0 / min_distances_stable) * sum_reciprocals
-
-    # Compute harmonic probabilities: p_j = (1/L_j) / S
-    p_j = (1.0 / distances) / S[:, None]
+    # Reuse the global forward normalization term: p_j = (1 / L_j) / sum_k (1 / L_k).
+    p_j = tl.exp(-tl.log(distances) - lse[:, None])
 
     # Compute gradients: dL/dL_j
     if HAS_TARGETS:
@@ -210,7 +203,7 @@ def _harmax_backward_kernel(
 
     # Compute (v - w_j) for each pair
     # We need to reshape for broadcasting
-    v_expanded = e_block[:, :, None]  # (BLOCK_B, BLOCK_D, 1)
+    v_expanded = e_block[:, None, :]  # (BLOCK_B, 1, BLOCK_D)
     w_expanded = c_block[None, :, :]  # (1, BLOCK_V, BLOCK_D)
     v_minus_w = v_expanded - w_expanded  # (BLOCK_B, BLOCK_V, BLOCK_D)
 
@@ -334,7 +327,7 @@ def harmax_backward_kernel(
     de_locks = e.new_zeros((triton.cdiv(B, nd_locks), nd_locks), dtype=torch.int32)
     dc_locks = c.new_zeros((triton.cdiv(c.size(0), nd_locks), nd_locks), dtype=torch.int32)
 
-    _harmonic_backward_kernel[grid](
+    _harmax_backward_kernel[grid](
         e,
         c,
         lse,

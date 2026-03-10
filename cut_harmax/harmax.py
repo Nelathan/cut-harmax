@@ -32,16 +32,10 @@ class HarMaxFunction(torch.autograd.Function):
         c: torch.Tensor,
         params: HarMaxParams,
     ) -> torch.Tensor:
-        needs_grad = e.requires_grad or c.requires_grad
-
-        # Pre-compute ||v||^2 for all embeddings
-        v_norm_sq = (e * e).sum(dim=1).float()  # (batch_size,)
-
         # Compute HarMax LSE (log-sum-reciprocal normalization)
         harmax_lse = harmax_lse_forward_kernel(
             e,
             c,
-            v_norm_sq,
             valids=params.valids,
         )
 
@@ -66,14 +60,14 @@ class HarMaxFunction(torch.autograd.Function):
         else:
             raise ValueError(f"Unknown reduction {reduction}")
 
-        ctx.save_for_backward(e, c, harmax_lse, params.targets, params.valids, v_norm_sq, w_norm_sq)
+        ctx.save_for_backward(e, c, harmax_lse, params.targets, params.valids)
         ctx.params = params
 
         return loss
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, None]:
-        h, w, harmax_lse, targets, valids, v_norm_sq, w_norm_sq = ctx.saved_tensors
+        h, w, harmax_lse, targets, valids = ctx.saved_tensors
 
         params = cast(HarMaxParams, ctx.params)
         reduction = params.reduction

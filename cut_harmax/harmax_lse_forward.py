@@ -1,12 +1,10 @@
 # Copyright (C) 2024 Apple Inc. All Rights Reserved.
-from typing import Literal, overload
-
 import torch
 import triton
 import triton.language as tl
 
 from cut_harmax.tl_autotune import cce_forward_autotune
-from cut_harmax.tl_utils import b_bin_fn
+from cut_harmax.tl_utils import b_bin_fn, tl_logaddexp
 
 
 def _harmax_lse_forward_kernel(
@@ -103,10 +101,8 @@ def _harmax_lse_forward_kernel(
     reciprocals = 1.0 / stable_distances
     sum_reciprocals = tl.sum(reciprocals, axis=1)
 
-    # Compute harmonic loss: log(L_min) + log(sum(1/L_j)) - log(sum_reciprocals)
-    # L = log(L_y) - log(sum(1/L_j))
-    # But we use the stable formulation: L = log(L_min) + log(sum_reciprocals)
-    harmonic_loss = tl.log(this_min) + tl.log(sum_reciprocals)
+    # This block contributes a partial log(sum_j 1 / L_j) term.
+    harmonic_lse = -tl.log(this_min) + tl.log(sum_reciprocals)
 
     lse_ptrs = LSE + (stride_lse_b * off_b)
 
@@ -117,17 +113,10 @@ def _harmax_lse_forward_kernel(
     current_loss = tl.load(lse_ptrs, mask=o_mask, other=0.0, eviction_policy="evict_last")
     # Since we're doing reduction, we need to combine losses from different blocks
     # We use log-sum-exp again for the reduction across vocabulary blocks
-    combined_loss = tl_logaddexp(current_loss, harmonic_loss)
+    combined_loss = tl_logaddexp(current_loss, harmonic_lse)
     tl.store(lse_ptrs, combined_loss, mask=o_mask, eviction_policy="evict_last")
 
     tl.atomic_xchg(this_locks, 0)
-
-
-def tl_logaddexp(a: tl.tensor, b: tl.tensor) -> tl.tensor:
-    """Stable log-sum-exp operation for two tensors"""
-    mx = tl.maximum(a, b)
-    return mx + tl.log(tl.exp(a - mx) + tl.exp(b - mx))
-
 
 _harmax_lse_forward_kernel = triton.jit(_harmax_lse_forward_kernel)
 _harmax_lse_forward_kernel = triton.heuristics(  # type: ignore
@@ -144,7 +133,6 @@ _harmax_lse_forward_kernel = cce_forward_autotune()(_harmax_lse_forward_kernel) 
 def harmax_lse_forward_kernel(
     e: torch.Tensor,
     c: torch.Tensor,
-    v_norm_sq: torch.Tensor,
     valids: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """
@@ -153,7 +141,6 @@ def harmax_lse_forward_kernel(
     Args:
         e: Input embeddings (batch_size, embedding_dim)
         c: Classifier/weight matrix (vocab_size, embedding_dim)
-        v_norm_sq: Pre-computed ||v||^2 for all embeddings (batch_size,)
         valids: Optional validity mask for batch elements
 
     Returns:
@@ -162,7 +149,6 @@ def harmax_lse_forward_kernel(
     # Check constraints.
     assert e.shape[1] == c.shape[1], "Incompatible dimensions"
     assert e.is_contiguous(), "Matrix A must be contiguous"
-    assert v_norm_sq.shape[0] == e.shape[0], "v_norm_sq batch size mismatch"
     assert e.dtype == torch.bfloat16, "HarMax loss requires bfloat16 inputs"
     assert c.dtype == torch.bfloat16, "HarMax loss requires bfloat16 weights"
 
@@ -178,7 +164,7 @@ def harmax_lse_forward_kernel(
     w_norm_sq = (c * c).sum(dim=1).float()  # (vocab_size,)
 
     # Allocates output.
-    lse = e.new_full((B,), float("inf"), dtype=torch.float32)
+    lse = e.new_full((B,), -float("inf"), dtype=torch.float32)
     locks = e.new_full(
         (triton.cdiv(B, 128),),
         0,
