@@ -1,12 +1,16 @@
-## Cut Your Losses in Large-Vocabulary Language Models
+## Cut HarMax
 
-This software project accompanies the research paper:
-**[Cut Your Losses in Large-Vocabulary Language Models](https://arxiv.org/abs/2411.09009)**,
-*Erik Wijmans, Brody Huval, Alexander Hertzberg, Vladlen Koltun, and Philipp Krähenbühl*.
+This is a fork of Apple's [ml-cross-entropy](https://github.com/apple/ml-cross-entropy) (Cut Cross-Entropy, CCE; Wijmans, Huval, Hertzberg, Koltun and Krähenbühl, [arXiv 2411.09009](https://arxiv.org/abs/2411.09009)). `cut_cross_entropy/` is upstream's code, unchanged. `cut_harmax/` adds the harmonic loss (HarMax) of Baek, Liu, Tyagi and Tegmark, [arXiv 2502.01628](https://arxiv.org/abs/2502.01628), computed in the CCE style: the Euclidean distances to all `V` class prototypes are evaluated tile by tile in Triton and reduced on the fly, so the `[tokens, V]` matrix is never materialised.
 
-![](assets/cce_figure.png)
+With `d_j = ||e - c_j||`, the loss is `-log p_y` for `p_j = d_j^-n / sum_k d_k^-n`, equivalently cross-entropy on the logits `z_j = -n log d_j`. `n` defaults to `sqrt(D)`.
 
-As language models grow ever larger, so do their vocabularies. This has shifted the memory footprint of LLMs during training disproportionately to one single layer: the cross-entropy in the loss computation. Cross-entropy builds up a logit matrix with entries for each pair of input tokens and vocabulary items and, for small models, consumes an order of magnitude more memory than the rest of the LLM combined. We propose Cut Cross-Entropy (CCE), a method that computes the cross-entropy loss without materializing the logits for all tokens into global memory. Rather, CCE only computes the logit for the correct token and evaluates the log-sum-exp over all logits on the fly. We implement a custom kernel that performs the matrix multiplications and the log-sum-exp reduction over the vocabulary in flash memory, making global memory consumption for the cross-entropy computation negligible. This has a dramatic effect. Taking the Gemma 2 (2B) model as an example, CCE reduces the memory footprint of the loss computation from 24 GB to 1 MB, and the total training-time memory consumption of the classifier head from 28 GB to 1 GB. To improve the throughput of CCE, we leverage the inherent sparsity of softmax and propose to skip elements of the gradient computation that have a negligible (i.e., below numerical precision) contribution to the gradient. Experiments demonstrate that the dramatic reduction in memory consumption is accomplished without sacrificing training speed or convergence.
+```python
+from cut_harmax import cut_harmax_loss
+
+loss = cut_harmax_loss(embeddings, prototypes, labels)  # n = sqrt(D); also: n, ignore_index, reduction, shift, eps
+```
+
+Status: forward and backward kernels are tested against a float64 reference (`tests/test_harmax.py`); on an RTX 4070 SUPER at B=4096, D=2048, V=32768 (bf16) the backward needs about 0.3 GB extra instead of 3.7 GB and runs about 1.4x slower than the materialising reference. See `AGENTS.md` for the math and how to run the tests, and `PLAN.md` for open items. The rest of this README is upstream's CCE documentation.
 
 ## Getting started
 

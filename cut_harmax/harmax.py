@@ -1,170 +1,142 @@
-# Copyright (C) 2024 Apple Inc. All Rights Reserved.
-from dataclasses import dataclass
-from typing import cast
+import math
 
 import torch
 
-from cut_harmax.harmax_backward import harmax_backward_kernel
-from cut_harmax.harmax_lse_forward import harmax_lse_forward_kernel
-from cut_harmax.indexed_distance import indexed_distance_forward_kernel
-from cut_harmax.constants import IGNORE_INDEX
-from cut_harmax.doc import LINEAR_CROSS_ENTROPY_DOC, add_doc_start
-from cut_harmax.utils import (
-    _build_flat_valids,
-    handle_reduction_none,
-)
+IGNORE_INDEX: int = -100
 
 
-@dataclass
-class HarMaxParams:
-    targets: torch.Tensor
-    valids: torch.Tensor | None
-    reduction: str
-    shift: bool
-    batch_shape: torch.Size
+def harmax_logits(
+    e: torch.Tensor, c: torch.Tensor, n: float, eps: float
+) -> torch.Tensor:
+    """Harmonic logits z_bj = -n * log d_bj, materialised as [B, V].
+
+    d_bj^2 = max(||x_b||^2 + ||w_j||^2 - 2 x_b.w_j, 0) + eps. softmax(z) is HarMax:
+    p_bj = d_bj^-n / sum_k d_bk^-n. Reference implementation; also used on CPU.
+    """
+    if e.dtype in (torch.bfloat16, torch.float16):
+        e, c = e.float(), c.float()
+    d2 = (e * e).sum(-1, keepdim=True) + (c * c).sum(-1) - 2.0 * (e @ c.T)
+    return -0.5 * n * torch.log(d2.clamp_min(0.0) + eps)
 
 
-class HarMaxFunction(torch.autograd.Function):
+def harmax_nll_reference(
+    e: torch.Tensor, c: torch.Tensor, targets: torch.Tensor, n: float, eps: float
+) -> torch.Tensor:
+    """Per-row -log p_y. e: [B, D], c: [V, D], targets: [B]."""
+    z = harmax_logits(e, c, n, eps)
+    return torch.logsumexp(z, dim=-1) - z.gather(1, targets[:, None]).squeeze(1)
+
+
+def _kernel_nll(e, c, targets, n, eps):
+    if e.size(0) == 0:
+        return harmax_nll_reference(e, c, targets, n, eps)
+    return _HarMaxNLL.apply(e, c, targets, n, eps)
+
+
+class _HarMaxNLL(torch.autograd.Function):
     @staticmethod
-    def forward(
-        ctx,
-        e: torch.Tensor,
-        c: torch.Tensor,
-        params: HarMaxParams,
-    ) -> torch.Tensor:
-        # Compute HarMax LSE (log-sum-reciprocal normalization)
-        harmax_lse = harmax_lse_forward_kernel(
-            e,
-            c,
-            valids=params.valids,
-        )
+    def forward(ctx, e, c, targets, n, eps):
+        from cut_harmax.harmax_kernels import harmax_nll_forward
 
-        # Compute distance for the correct token
-        # Pre-compute ||w||^2 for all vocabulary items
-        w_norm_sq = (c * c).sum(dim=1).float()  # (vocab_size,)
-        target_distance = indexed_distance_forward_kernel(
-            e, c, w_norm_sq, params.targets, params.shift, params.valids
-        )
-
-        # Final loss: L = log(L_y) - log(sum(1/L_j))
-        # Note: harmax_lse already contains log(sum(1/L_j)) term
-        nll = torch.log(target_distance) - harmax_lse
-
-        reduction = params.reduction
-        if reduction == "mean":
-            loss = nll.mean()
-        elif reduction == "sum":
-            loss = nll.sum()
-        elif reduction == "none":
-            loss = handle_reduction_none(params.batch_shape, params.valids, params.shift, nll)
-        else:
-            raise ValueError(f"Unknown reduction {reduction}")
-
-        ctx.save_for_backward(e, c, harmax_lse, params.targets, params.valids)
-        ctx.params = params
-
-        return loss
+        nll, lse = harmax_nll_forward(e, c, targets, n, eps)
+        ctx.save_for_backward(e, c, targets, lse)
+        ctx.n, ctx.eps = n, eps
+        return nll
 
     @staticmethod
-    def backward(ctx, grad_out: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, None]:
-        h, w, harmax_lse, targets, valids = ctx.saved_tensors
+    def backward(ctx, grad_out):
+        from cut_harmax.harmax_kernels import harmax_backward
 
-        params = cast(HarMaxParams, ctx.params)
-        reduction = params.reduction
-        if reduction == "mean":
-            grad_scale = 1 / harmax_lse.numel()
-        elif reduction == "sum":
-            grad_scale = 1.0
-        elif reduction == "none":
-            grad_scale = 1.0
-            grad_out = grad_out.view(-1)
-        else:
-            raise ValueError(f"Unknown reduction {reduction}")
-
-        de, dc = harmax_backward_kernel(
-            grad_out,
-            h,
-            w,
-            harmax_lse,
-            valids,
-            targets=targets,
-            shift=params.shift,
-            grad_scale=grad_scale,
-        )
-
-        return de, dc, None
+        e, c, targets, lse = ctx.saved_tensors
+        de, dc = harmax_backward(grad_out, e, c, targets, lse, ctx.n, ctx.eps)
+        return de, dc, None, None, None
 
 
-def harmax_apply(
+def _harmax_loss(
+    nll_fn,
     e: torch.Tensor,
     c: torch.Tensor,
-    params: HarMaxParams,
+    targets: torch.Tensor,
+    n: float | None,
+    ignore_index: int,
+    reduction: str,
+    shift: bool,
+    eps: float,
 ) -> torch.Tensor:
-    loss = HarMaxFunction.apply(e, c, params)
-    assert isinstance(loss, torch.Tensor)
+    assert e.shape[:-1] == targets.shape, (e.shape, targets.shape)
+    assert e.size(-1) == c.size(1)
+    if reduction not in ("mean", "sum", "none"):
+        raise ValueError(f"Unknown reduction {reduction}")
+    if n is None:
+        n = math.sqrt(c.size(1))
 
-    if params.shift and params.reduction == "none":
-        loss = loss[..., 1:]
+    if shift:
+        e = e[..., :-1, :]
+        targets = targets[..., 1:]
+    out_shape = targets.shape
 
-    return loss
+    e = e.reshape(-1, e.size(-1))
+    targets = targets.reshape(-1)
+    valid = (targets != ignore_index).nonzero().squeeze(1)
+
+    # Gathering the valid rows keeps ignore_index out of the kernels; autograd scatters the
+    # gradient back to e.
+    nll = nll_fn(e[valid].contiguous(), c.contiguous(), targets[valid].contiguous(), n, eps)
+
+    if reduction == "sum":
+        return nll.sum()
+    if reduction == "mean":
+        return nll.sum() / valid.numel()
+    return nll.new_zeros(targets.numel()).index_put((valid,), nll).view(out_shape)
 
 
 def cut_harmax_loss(
     e: torch.Tensor,
     c: torch.Tensor,
     targets: torch.Tensor,
+    n: float | None = None,
     ignore_index: int = IGNORE_INDEX,
     reduction: str = "mean",
     shift: bool = False,
+    eps: float = 1e-6,
 ) -> torch.Tensor:
-    """
-    HarMax Loss using fused Triton kernels.
+    """Harmonic loss without materialising the [tokens, vocab] distance matrix.
 
-    This function computes the harmonic loss: L = -log((1/L_y) / sum_j(1/L_j))
-    where L_j = ||v - w_j||^2 is the squared Euclidean distance between
-    embedding v and weight vector w_j.
-
-    This implementation uses the "Cut" technique to avoid materializing the
-    full (batch_size, vocab_size) distance matrix in VRAM.
+    loss = -log p_y with p_j = d_j^-n / sum_k d_k^-n and d_j = ||e - c_j||_2
+    (Baek et al., arXiv 2502.01628). On CUDA this runs fused Triton kernels (fp32
+    accumulation); elsewhere it falls back to the materialising reference.
 
     Args:
-        e: Input embeddings (..., embedding_dim) - must be bfloat16
-        c: Classifier/weight matrix (vocab_size, embedding_dim) - must be bfloat16
-        targets: Target indices (...)
-        ignore_index: Index to ignore in loss computation
-        reduction: Reduction method ('mean', 'sum', or 'none')
-        shift: Whether to shift targets (for causal language modeling)
-
-    Returns:
-        HarMax loss tensor
+        e: embeddings [..., D].
+        c: class prototypes [V, D], same dtype as e (fp32, bf16 or fp16).
+        targets: class indices [...].
+        n: harmonic exponent. Defaults to sqrt(D), the paper's recommendation for large models.
+        ignore_index: targets with this value contribute nothing.
+        reduction: "mean" (over non-ignored targets), "sum" or "none".
+        shift: predict targets[..., 1:] from e[..., :-1, :]. With "none" the result has the
+            shape of targets[..., 1:].
+        eps: added to the squared distance; keeps log and 1/d^2 finite when e == c_j.
     """
-    assert e.size()[0:-1] == targets.size()
-    assert e.size(-1) == c.size(1)
+    if e.dtype != c.dtype:
+        raise ValueError(f"e and c must have the same dtype, got {e.dtype} and {c.dtype}")
+    use_kernel = e.is_cuda and e.dtype in (torch.float32, torch.bfloat16, torch.float16)
+    return _harmax_loss(
+        _kernel_nll if use_kernel else harmax_nll_reference,
+        e, c, targets, n, ignore_index, reduction, shift, eps,
+    )  # fmt: skip
 
-    # Enforce bfloat16 for HarMax loss stability
-    if e.dtype != torch.bfloat16:
-        raise ValueError(f"HarMax loss requires bfloat16 inputs, got {e.dtype}")
-    if c.dtype != torch.bfloat16:
-        raise ValueError(f"HarMax loss requires bfloat16 weights, got {c.dtype}")
 
-    batch_shape = targets.size()
-
-    e = e.contiguous()
-    targets = targets.contiguous()
-
-    valids = _build_flat_valids(targets, ignore_index, shift)
-
-    e = e.flatten(0, -2)
-    targets = targets.flatten()
-
-    return harmax_apply(
-        e,
-        c,
-        HarMaxParams(
-            targets,
-            valids,
-            reduction,
-            shift,
-            batch_shape,
-        ),
+def harmax_loss_reference(
+    e: torch.Tensor,
+    c: torch.Tensor,
+    targets: torch.Tensor,
+    n: float | None = None,
+    ignore_index: int = IGNORE_INDEX,
+    reduction: str = "mean",
+    shift: bool = False,
+    eps: float = 1e-6,
+) -> torch.Tensor:
+    """cut_harmax_loss computed by plain autograd over the materialised logits."""
+    return _harmax_loss(
+        harmax_nll_reference, e, c, targets, n, ignore_index, reduction, shift, eps
     )

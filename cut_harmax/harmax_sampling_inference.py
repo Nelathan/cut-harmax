@@ -1,48 +1,38 @@
-# Copyright (C) 2024 Apple Inc. All Rights Reserved.
+import math
+
 import torch
-from torch.nn import functional as F
+
+from cut_harmax.harmax import harmax_logits
 
 
-@torch.compile
+@torch.no_grad()
 def harmax_sample(
     hidden_states: torch.Tensor,
     weight_matrix: torch.Tensor,
-    temperature: float = 0.8,
-    min_p: float = 0.01,
+    n: float | None = None,
+    temperature: float = 1.0,
+    min_p: float = 0.0,
+    eps: float = 1e-6,
 ) -> torch.Tensor:
-    """
-    Fast HarMax sampling for inference.
+    """Sample one class per row from p_j proportional to d_j^(-n / temperature).
 
-    Uses min_p filtering for creative writing - allows dominant tokens
-    while maintaining entropy for flat distributions.
+    Temperature acts on the harmonic exponent, so the distribution is the training HarMax
+    at temperature 1. Materialises [rows, V]; intended for inference on a few rows.
 
     Args:
-        hidden_states: Input embeddings (batch_size, embed_dim)
-        weight_matrix: Language model head (vocab_size, embed_dim)
-        temperature: Sampling temperature
-        min_p: Minimum probability threshold (default 0.01 = 1%)
+        hidden_states: [rows, D].
+        weight_matrix: [V, D].
+        n: harmonic exponent used in training; defaults to sqrt(D).
+        temperature: divides the exponent. Lower is greedier.
+        min_p: drop classes with p below min_p * max p.
+        eps: as in cut_harmax_loss.
 
     Returns:
-        Sampled token indices (batch_size,)
+        Sampled class indices [rows].
     """
-    eps = 1e-9
-
-    # Compute squared Euclidean distances
-    distances = torch.sum((hidden_states[:, None, :] - weight_matrix[None, :, :]) ** 2, dim=2)
-
-    # Apply temperature scaling
-    scaled_distances = distances / temperature + eps
-
-      # HarMax normalization: p_j = (1/L_j) / sum(1/L_k)
-    reciprocal_distances = 1.0 / scaled_distances
-    probs = reciprocal_distances / reciprocal_distances.sum(dim=-1, keepdim=True)
-
-    # Min-P filtering: eliminate tokens below probability threshold
-    max_prob, _ = torch.max(probs, dim=-1, keepdim=True)
-    min_threshold = max_prob * min_p
-    mask = probs >= min_threshold
-    probs = probs.masked_fill(~mask, 0.0)
-    probs = probs / probs.sum(dim=-1, keepdim=True)
-
-    # Sample from filtered distribution
+    if n is None:
+        n = math.sqrt(weight_matrix.size(1))
+    probs = torch.softmax(harmax_logits(hidden_states, weight_matrix, n / temperature, eps), -1)
+    if min_p > 0.0:
+        probs = probs.masked_fill(probs < min_p * probs.amax(-1, keepdim=True), 0.0)
     return torch.multinomial(probs, 1).squeeze(-1)
